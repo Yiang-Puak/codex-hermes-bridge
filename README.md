@@ -1,19 +1,31 @@
-# codex-hermes-bridge
+# Hermes Bridge
 
-本项目是一个本地、stdio-only 的 Codex/Sol → Hermes Worker/Team 执行桥。
+**让并发 Agent 交付真实 Git 证据，而不是只返回一段“任务已完成”。**
 
-Codex/Sol 负责理解需求、规划、拆解任务、选择 worker 和最终验收；MCP bridge 负责确定性路由、runtime 适配、并发、工作区隔离和 Git 证据；Hermes 负责实际执行。Provider、model、profile 和 WSL distro 都来自配置，仓库不保存 API key，也不启动 daemon、数据库或 HTTP 服务。
+本地 stdio MCP 执行桥。Codex / Sol 负责规划与验收；Bridge 固定路由、控制并发、隔离 Git 工作树；Hermes Worker 在各自的工作区执行。Bridge 报告实际变更，不自动合并，也不把 Worker 的口头结果当成验收。
 
-默认工作流是 `hermes-team` 执行 Skill。原有 `hermes-review` immutable-bundle 审查流水线继续保留，但只有用户明确要求独立审查时才使用。
+![Hermes Bridge 执行报告：两个任务成功、一个模拟失败，Git 工作树互相隔离](docs/assets/hermes-run-report.png)
 
-## 工作流
+## 90 秒复现：一份可打开的执行报告
 
-```text
-User -> Codex/Sol plan -> MCP bridge route -> Hermes profile/model
-     -> worker edits/tests -> structured Git evidence -> Codex/Sol acceptance
+从源码检出运行（Node.js 20+、Git）：
+
+```sh
+npm ci
+npm run demo:report
 ```
 
-并行写任务默认使用独立 Git worktree；bridge 不自动 merge、不回滚用户改动、不替 Codex 判断代码是否正确。
+打开 `demo-output/hermes-run-report.html`。报告默认把预设失败定位到退出码、执行阶段和 Git 证据；点击时间线可切换任务，或筛掉成功项。三个固定任务经真实调度，模型 Worker 是模拟的；其中一个预定失败，另两个各写入一份 `result.txt`，原工作区保持干净。并发峰值与耗时是当次运行的实测，不是模型性能基准。安装依赖需要网络，**运行演示无须 Hermes、Codex、模型账号或 API key**。可运行 `npm run demo:offline` 查看原版 JSON。详见[报告使用与验证](docs/offline-report.md)。
+
+### 三层分工
+
+| 层 | 做什么 | 不做什么 |
+| --- | --- | --- |
+| **Codex / Sol** | 拆出独立任务，给出路径边界与验收条件 | 不以 Worker 文本代替验收 |
+| **Hermes Bridge** | 确定性路由、有界并发、隔离工作树、采集 Git 证据 | 不自动合并，不回滚用户已有改动 |
+| **Hermes Worker** | 执行任务契约，返回产物与可核对结果 | 不替协调者作最终判断 |
+
+默认使用 `hermes-team`；旧 `hermes-review` 仍作为显式审查能力保留。Provider、model、profile、WSL distro 都由配置决定；执行桥不保存 API key，不启动 daemon、HTTP 服务或数据库。
 
 ## 快速开始
 

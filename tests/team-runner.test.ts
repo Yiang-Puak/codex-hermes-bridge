@@ -1,60 +1,11 @@
-import { mkdtemp, rm, writeFile } from "node:fs/promises";
-import { join, relative } from "node:path";
-import { tmpdir } from "node:os";
+import { rm } from "node:fs/promises";
 import { describe, expect, it } from "vitest";
 import { runCommand } from "../src/command.js";
 import { BridgeConfigSchema } from "../src/types.js";
 import { HermesCliProvider } from "../src/providers/hermes-cli.js";
 import type { HermesRuntime, RuntimeCommand, RuntimeResult } from "../src/runtime/runtime.js";
 import { runTeam } from "../src/execution/team-runner.js";
-
-class ParallelFakeRuntime implements HermesRuntime {
-  readonly kind = "direct" as const;
-  active = 0;
-  maximum = 0;
-
-  async run(command: RuntimeCommand): Promise<RuntimeResult> {
-    if (command.args.includes("--help")) {
-      return {
-        stdout: "usage: hermes chat --query QUERY",
-        stderr: "",
-        exitCode: 0,
-        timedOut: false,
-        runtime: "direct",
-        command: "fake-hermes",
-        args: command.args
-      };
-    }
-    if (command.args.includes("sessions") && command.args.includes("export")) {
-      return {
-        stdout: JSON.stringify({ input_tokens: 10, output_tokens: 5, api_call_count: 2, tool_call_count: 1 }),
-        stderr: "",
-        exitCode: 0,
-        timedOut: false,
-        runtime: "direct",
-        command: "fake-hermes",
-        args: command.args
-      };
-    }
-    this.active += 1;
-    this.maximum = Math.max(this.maximum, this.active);
-    await new Promise((resolve) => setTimeout(resolve, 60));
-    const profile = command.args[command.args.indexOf("-p") + 1] ?? "unknown";
-    if (profile !== "fail") {
-      await writeFile(join(command.cwd ?? ".", "result.txt"), `${profile}\n`, "utf8");
-    }
-    this.active -= 1;
-    return {
-      stdout: profile === "fail" ? "" : `completed ${profile}`,
-      stderr: `${profile === "fail" ? "fake failure\n" : ""}session_id: ${profile}`,
-      exitCode: profile === "fail" ? 1 : 0,
-      timedOut: false,
-      runtime: "direct",
-      command: "fake-hermes",
-      args: command.args
-    };
-  }
-}
+import { config, createFixture, ParallelFakeRuntime, runOfflineTeamDemo, task } from "./fixtures/offline-team.js";
 
 class FailFastRuntime implements HermesRuntime {
   readonly kind = "direct" as const;
@@ -77,82 +28,22 @@ class FailFastRuntime implements HermesRuntime {
   }
 }
 
-const task = (id: string) => ({
-  id,
-  objective: "Write the result marker.",
-  context: "Independent fake worker task.",
-  requirements: ["Write result.txt in the assigned workspace."],
-  scope: { allowedPaths: ["result.txt"], forbiddenPaths: [] },
-  acceptanceCriteria: ["The result marker exists."],
-  validation: ["Read result.txt."]
-});
-
-async function createFixture(): Promise<string> {
-  const root = await mkdtemp(join(tmpdir(), "chb-team-"));
-  await writeFile(join(root, "README.md"), "fixture\n", "utf8");
-  for (const args of [
-    ["init", "-q"],
-    ["config", "user.email", "team-test@example.invalid"],
-    ["config", "user.name", "Team Test"],
-    ["add", "."],
-    ["commit", "-qm", "fixture"]
-  ]) {
-    const result = await runCommand("git", ["-C", root, ...args], { timeoutMs: 10_000 });
-    if (result.exitCode !== 0) throw new Error(result.stderr);
-  }
-  return root;
-}
-
-function config() {
-  return BridgeConfigSchema.parse({
-    hermes: { runtime: "direct", command: "fake-hermes", queryMode: "auto" },
-    providers: { local: { hermesProvider: "local" } },
-    models: { fixture: { provider: "local", model: "fixture/model" } },
-    workers: {
-      alpha: { profile: "alpha", model: "fixture", role: "implementation", sideEffectPolicy: "local_files_allowed" },
-      fail: { profile: "fail", model: "fixture", role: "implementation", sideEffectPolicy: "local_files_allowed" },
-      beta: { profile: "beta", model: "fixture", role: "implementation", sideEffectPolicy: "local_files_allowed" }
-    },
-    teams: { default: { roles: { alpha: "alpha", fail: "fail", beta: "beta" }, maxParallel: 2 } },
-    execution: { maxParallel: 2, parallelWriteWorkspaceMode: "worktree", collectGitEvidence: true }
-  });
-}
-
 describe("runTeam", () => {
   it("bounds parallel writes, isolates worktrees, and keeps failed results", async () => {
-    const root = await createFixture();
-    const runtime = new ParallelFakeRuntime();
-    const bridgeConfig = config();
-    const provider = new HermesCliProvider(bridgeConfig, runtime);
-    const requests = ["alpha", "fail", "beta"].map((worker) => ({
-      id: worker,
-      worker,
-      cwd: root,
-      task: task(worker)
-    }));
-    const worktrees: string[] = [];
-    try {
-      const result = await runTeam(bridgeConfig, { team: "default", mode: "parallel", tasks: requests }, provider);
-      worktrees.push(...result.results.map((item) => item.workspace.worktreePath).filter((value): value is string => Boolean(value)));
+    const report = await runOfflineTeamDemo();
 
-      expect(result.status).toBe("partial");
-      expect(result.maxParallel).toBe(2);
-      expect(result.results.map((item) => item.status)).toEqual(["completed", "failed", "completed"]);
-      expect(result.usage).toMatchObject({ measuredWorkers: 3, totalWorkers: 3, totalTokens: 45, apiCalls: 6 });
-      expect(runtime.maximum).toBeLessThanOrEqual(2);
-      expect(new Set(worktrees).size).toBe(3);
-      expect(worktrees.every((worktree) => relative(root, worktree).startsWith(".."))).toBe(true);
-      expect(result.results.every((item) => item.workspace.mode === "worktree")).toBe(true);
-      expect(result.results.every((item) => item.evidence.changedFiles.includes("result.txt") || item.status === "failed")).toBe(true);
-
-      const status = await runCommand("git", ["-C", root, "status", "--porcelain=v1"], { timeoutMs: 10_000 });
-      expect(status.stdout.trim()).toBe("");
-    } finally {
-      for (const worktree of worktrees) {
-        await runCommand("git", ["-C", root, "worktree", "remove", "--force", worktree], { timeoutMs: 10_000 });
-      }
-      await rm(root, { recursive: true, force: true });
-    }
+    expect(report.status).toBe("partial");
+    expect(report.simulatedUsage).toMatchObject({ measuredWorkers: 3, totalWorkers: 3, totalTokens: 45, apiCalls: 6 });
+    expect(report.maxParallel).toBe(2);
+    expect(report.observedParallel).toBeGreaterThan(0);
+    expect(report.observedParallel).toBeLessThanOrEqual(2);
+    expect(report.distinctExternalWorktrees).toBe(3);
+    expect(report.originalWorkspaceClean).toBe(true);
+    expect(report.tasks).toEqual([
+      { id: "alpha", status: "completed", workspaceMode: "worktree", changedFiles: ["result.txt"] },
+      { id: "fail", status: "failed", workspaceMode: "worktree", changedFiles: [] },
+      { id: "beta", status: "completed", workspaceMode: "worktree", changedFiles: ["result.txt"] }
+    ]);
   });
 
   it("rejects duplicate task IDs before starting workers", async () => {

@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+- Added a credential-free preview of real team scheduling, worktree isolation, partial failure and Git evidence using the shared test worker.
+- Added a standalone HTML run report with measured worker timelines, expandable Git evidence, responsive layout, and a redesigned README entrypoint. The previous offline JSON command is unchanged.
+- Redesigned the report as a failure-first inspector with a selectable measured timeline, issue filtering, and touch/keyboard access to exit status and Git evidence.
+
 - Switched the configured `quick` route to DeepSeek V4.1 Flash and aligned the public Skill/default prompt with the live registry.
 - Hardened command execution with bounded output, stream-error propagation, cancellation, timeout handling, and profile-aware usage export.
 - Hardened Git evidence for staged/index-only edits, rename source paths, symlinks, Unicode paths, and bounded file hashing.
